@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -635,6 +638,204 @@ class RemoteControlTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(collector, return_exceptions=True)
 
 
+class FirefliesFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_feed_from_socket_to_brain_context(self) -> None:
+        from aiohttp import web
+        import socketio
+
+        from antitype import meeting as mod
+
+        sio = socketio.AsyncServer(async_mode="aiohttp")
+        app = web.Application()
+        sio.attach(app, socketio_path="/ws/realtime")
+        seen: dict = {}
+
+        async def _connect(sid, _environ, auth):
+            seen["auth"] = auth
+
+            async def _send():
+                for cid, who, text, start in (
+                    ("2", "Ravi", "Second line", 5.0),
+                    ("1", "Maya", "Frist", 1.0),
+                    ("1", "Maya", "First line", 1.0),
+                ):
+                    await sio.emit(
+                        "transcription.broadcast",
+                        {"payload": {"chunk_id": cid, "speaker_name": who, "text": text, "start_time": start}},
+                        to=sid,
+                    )
+
+            sio.start_background_task(_send)
+
+        async def _graphql(_request):
+            return web.json_response(
+                {"data": {"active_meetings": [{"id": "a", "title": "HOD"}, {"id": "b", "title": "Sales"}]}}
+            )
+
+        sio.on("connect", _connect)
+        app.router.add_post("/graphql", _graphql)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            with (
+                mock.patch.object(mod, "_GRAPHQL_URL", f"{base}/graphql"),
+                mock.patch.object(mod, "_REALTIME_URL", base),
+            ):
+                ambiguous = mod.FirefliesFeed("k", poll_sec=0.05)
+                task = asyncio.create_task(ambiguous.run())
+                await asyncio.sleep(0.2)
+                task.cancel()
+                self.assertNotIn("auth", seen)
+
+                feed = mod.FirefliesFeed("k", title="hod")
+                task = asyncio.create_task(feed.run())
+                for _ in range(60):
+                    if "First line" in feed.context():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(seen["auth"], {"token": "Bearer k", "transcriptId": "a"})
+                self.assertEqual(feed.context(), "Maya: First line\nRavi: Second line")
+
+                ctx = llm.ChatContext.empty()
+                agent = AntitypeAgent(bus=InMemoryTaskBus(task="t", status="running"), meeting=feed)
+                await agent.on_user_turn_completed(ctx, llm.ChatMessage(role="user", content=["hi"]))
+                self.assertIn("Ravi: Second line", ctx.items[-1].text_content)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await runner.cleanup()
+
+
+class MonicaPeopleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lookup_levels_and_failures(self) -> None:
+        from aiohttp import web
+
+        from antitype.people import MonicaPeople
+
+        contact = {
+            "id": 7,
+            "complete_name": "Asha Rao",
+            "description": "PRIVATE-DESC",
+            "last_activity_together": "2026-11-02T00:00:00Z",
+            "information": {
+                "career": {"job": "CTO", "company": "Acme"},
+                "dates": {"birthdate": {"date": "1980-SECRET"}},
+                "relationships": {
+                    "family": {
+                        "contacts": [
+                            {"relationship": {"name": "sister"}, "contact": {"complete_name": "Mina Rao"}}
+                        ]
+                    }
+                },
+            },
+            "addresses": [{"street": "SECRET-ST"}],
+            "contactFields": [{"content": "SECRET-PHONE"}],
+        }
+        seen: list[tuple[str, str]] = []
+
+        async def _api(request):
+            seen.append((request.method, request.path_qs))
+            if request.headers.get("Authorization") != "Bearer good":
+                return web.json_response({"message": "Unauthenticated."}, status=401)
+            if request.path == "/api/contacts":
+                rows = {
+                    "1": [contact, {"id": 8, "complete_name": "Asha Menon", "description": "knows Rao"}],
+                    "2": [{"id": 9, "complete_name": "Ravi Iyer"}, {"id": 1, "complete_name": "Me", "is_me": True}],
+                }
+                return web.json_response({"data": rows[request.query["page"]], "meta": {"last_page": 2}})
+            if request.path == "/api/contacts/7":
+                return web.json_response({"data": contact})
+            if request.path in ("/api/contacts/8", "/api/contacts/9"):
+                return web.json_response({"data": {"id": 8, "complete_name": "Asha Menon"}})
+            if request.path == "/api/contacts/7/notes":
+                return web.json_response({"data": [{"body": "PRIVATE-NOTE", "created_at": "2026-10-01"}]})
+            return web.json_response({"data": []})
+
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", _api)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            basic = await MonicaPeople(base, "good").lookup("Asha Row")
+            self.assertNotIn("Menon", basic)
+            self.assertIn("Acme", basic)
+            self.assertNotIn("PRIVATE", basic)
+            self.assertNotIn("Mina", basic)
+            full = await MonicaPeople(base, "good", level="full").lookup("Asha Rao")
+            self.assertIn("PRIVATE-NOTE", full)
+            self.assertIn("Mina Rao (sister)", full)
+            self.assertNotIn("SECRET", basic + full)
+            both = await MonicaPeople(base, "good", level="full").lookup("Asha")
+            self.assertEqual(len(json.loads(both)["matches"]), 2)
+            self.assertNotIn("PRIVATE-NOTE", both)
+            self.assertIn("No matching", await MonicaPeople(base, "good").lookup("Zed"))
+            with self.assertLogs("antitype.people", level="ERROR"):
+                self.assertIn("unavailable", await MonicaPeople(base, "bad").lookup("Asha"))
+            from antitype import people as people_mod
+
+            slow = MonicaPeople(base, "good")
+            release = asyncio.Event()
+
+            async def _slow_load():
+                await release.wait()
+                return []
+
+            with (
+                mock.patch.object(slow, "_load_names", _slow_load),
+                mock.patch.object(people_mod, "_MAX_WAIT_FOR_NAMES", 0.02),
+            ):
+                self.assertIn("still loading", await slow.lookup("Asha"))
+                release.set()
+                self.assertIn("No matching", await slow.lookup("Asha"))
+            self.assertEqual({m for m, _ in seen}, {"GET"})
+            self.assertFalse(any("Asha" in p or "query" in p for _, p in seen))
+        finally:
+            await runner.cleanup()
+
+        with self.assertRaises(ValueError):
+            MonicaPeople("http://monica.example.com", "k")
+        bus = InMemoryTaskBus(task="t", status="running")
+        with_people = AntitypeAgent(bus=bus, people=MonicaPeople(base, "good"))
+        self.assertEqual(len(with_people.tools), len(AntitypeAgent(bus=bus).tools) + 1)
+
+
+class OpenRouterSupportTests(unittest.TestCase):
+    def test_keychain_reference(self) -> None:
+        from antitype import config
+
+        ok = mock.Mock(returncode=0, stdout="s3cret\n")
+        missing = mock.Mock(returncode=44, stdout="")
+        with (
+            mock.patch.dict(os.environ, {"ANTITYPE_KC": "keychain:svc"}),
+            mock.patch.dict(config._keychain_cache, {}, clear=True),
+            mock.patch.object(config.subprocess, "run", side_effect=[missing, missing, ok]) as run,
+        ):
+            self.assertEqual(config.resolve_env("ANTITYPE_KC", required=False), "")
+            with self.assertRaises(RuntimeError):
+                config.resolve_env("ANTITYPE_KC")
+            self.assertEqual(config.resolve_env("ANTITYPE_KC"), "s3cret")
+            self.assertEqual(config.resolve_env("ANTITYPE_KC"), "s3cret")
+            self.assertEqual(run.call_count, 3)
+
+    def test_function_tools_only_for_openrouter(self) -> None:
+        from anthropic.types.computer_member_name import ComputerMemberName
+        from typing import get_args
+
+        from antitype.hands.function_tools import build_function_tools, needs_function_tools
+
+        self.assertTrue(needs_function_tools("https://openrouter.ai/api/"))
+        self.assertFalse(needs_function_tools("https://api.anthropic.com"))
+        self.assertFalse(needs_function_tools("https://notopenrouter.ai"))
+        self.assertEqual(
+            {t["name"] for t in build_function_tools()}, set(get_args(ComputerMemberName))
+        )
+
+
 class WorkerResilienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_transient_retry_and_fatal_error_sets_bus_error(self) -> None:
         import anthropic
@@ -1048,6 +1249,180 @@ class PreflightAndOnboardTests(unittest.TestCase):
                     pos += 12 + length
                 self.assertTrue({b"IHDR", b"IDAT", b"IEND"}.issubset(chunk_types))
                 self.assertFalse(chunk_types & {b"eXIf", b"tEXt", b"iTXt", b"zTXt"})
+
+
+class WebHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        self.ready = False
+        cfg = load_config(Path("antitype.toml"), dotenv_path=Path(".nonexistent_env"))
+        env = {
+            "LIVEKIT_URL": "wss://example.livekit.cloud",
+            "LIVEKIT_API_KEY": "devkey",
+            "LIVEKIT_API_SECRET": "secret_key_that_is_long_enough_for_hs256_signing",
+        }
+        patcher = mock.patch.dict(os.environ, env, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        app = create_web_app(cfg, auth_token="secret-tok", ready=lambda: self.ready)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_odd_tokens_are_refused_without_crashing(self) -> None:
+        for bad in ("%C3%A9", "%FF", "secret-tok%00", ""):
+            resp = await self.client.get(f"/api/token?k={bad}")
+            self.assertEqual(resp.status, 401, bad)
+
+    async def test_no_token_until_worker_is_ready(self) -> None:
+        self.assertEqual((await self.client.get("/api/token?k=secret-tok")).status, 503)
+        self.assertEqual((await self.client.get("/api/token?k=wrong")).status, 401)
+        self.ready = True
+        self.assertEqual((await self.client.get("/api/token?k=secret-tok")).status, 200)
+
+    async def test_pages_load_only_bundled_livekit_and_send_security_headers(self) -> None:
+        for page in ("/stage", "/phone"):
+            resp = await self.client.get(page)
+            html = await resp.text()
+            self.assertEqual(re.findall(r'<script src="([^"]+)"', html), ["/vendor/livekit-client-2.26.3.umd.js"])
+            self.assertIn("frame-ancestors 'none'", resp.headers["Content-Security-Policy"])
+            self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
+        script = await self.client.get("/vendor/livekit-client-2.26.3.umd.js")
+        self.assertEqual(script.status, 200)
+        self.assertEqual((await self.client.get("/vendor/../.env")).status, 404)
+
+
+class MeetTests(unittest.TestCase):
+    def _guard(self, tmp: str):
+        from antitype.guard import Guard
+
+        seen: list[str] = []
+        return Guard({"livekit.cloud", "openrouter.ai"}, seen.append, Path(tmp) / "s.log"), seen
+
+    def test_guard_blocks_programs_and_flags_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            guard, seen = self._guard(tmp)
+            for event, args in (
+                ("subprocess.Popen", ("/bin/sh", ["/bin/sh", "-c", "x"], None, None)),
+                ("subprocess.Popen", ("curl", ["curl"], None, None)),
+                ("os.system", ("security",)),
+            ):
+                with self.assertRaises(PermissionError):
+                    guard._hook(event, args)
+            guard._hook("subprocess.Popen", ("/usr/bin/security", [], None, None))
+            guard._hook("socket.getaddrinfo", ("x.livekit.cloud", 443))
+            guard._hook("socket.getaddrinfo", ("127.0.0.1", 443))
+            self.assertEqual(len(seen), 3)
+            guard._hook("socket.getaddrinfo", ("evil-livekit.cloud", 443))
+            guard._hook("socket.getaddrinfo", ("livekit.cloud.evil.example", 443))
+            self.assertEqual(len(seen), 5)
+            self.assertEqual(len((Path(tmp) / "s.log").read_text().splitlines()), 5)
+
+    def test_guard_really_stops_a_program(self) -> None:
+        code = (
+            "import subprocess,sys,pathlib,tempfile;from antitype.guard import Guard;"
+            "d=tempfile.mkdtemp();Guard([],print,pathlib.Path(d)/'l').install();"
+            "\ntry: subprocess.run(['/bin/echo','ESCAPED'])\nexcept PermissionError: print('stopped')"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False).stdout
+        self.assertIn("stopped", out)
+        self.assertNotIn("ESCAPED\n", out)
+
+    def test_meet_command_needs_no_arguments(self) -> None:
+        from antitype.cli import _build_parser
+
+        def parse(*args: str):
+            return _build_parser().parse_args(["meet", *args])
+
+        plain = parse()
+        self.assertEqual((plain.title, plain.guest, plain.monica, plain.minutes), ("", "", None, 60))
+        self.assertEqual((parse("--monica", "Weekly").monica, parse("--monica", "Weekly").title), ("basic", "Weekly"))
+        self.assertEqual(parse("--monica-full").monica, "full")
+
+    def test_bridge_hears_sound_on_any_channel(self) -> None:
+        import numpy as np
+
+        from antitype.audio_bridge import loudest_channel
+
+        for channel in (0, 2, 15):
+            frames = np.zeros((480, 16), dtype=np.int16)
+            frames[:, channel] = -1234
+            out = np.frombuffer(loudest_channel(frames.tobytes(), 16), dtype=np.int16)
+            self.assertEqual(out.tolist(), [-1234] * 480)
+
+    def test_intro_always_discloses_ai(self) -> None:
+        from antitype.meet import build_intro
+
+        for owner, guest in (("", ""), ("Sam", "Ravi")):
+            greeting, task = build_intro(owner, guest)
+            self.assertIn("AI clone", greeting)
+            self.assertIn("not a human", task)
+
+    def test_no_hands_session_has_no_screen_or_network_exposure(self) -> None:
+        src = Path("antitype/cli.py").read_text(encoding="utf-8")
+        self.assertIn("desktop=None if opts.no_hands else desktop", src)
+        self.assertRegex(src, r'(?s)AgentServer\(.{0,500}?host="127\.0\.0\.1"')
+        from antitype.brain.agent import AntitypeAgent
+        agent = AntitypeAgent(bus=InMemoryTaskBus(task="t"), desktop=None, instructions="x")
+        self.assertIn("Cannot see the screen", asyncio.run(agent.look_at_screen()))
+
+
+class LaunchCheckTests(unittest.TestCase):
+    def test_changed_or_unapproved_code_does_not_start(self) -> None:
+        script = Path("scripts/antitype-meet").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, state = Path(tmp) / "repo", Path(tmp) / "state"
+            (repo / ".venv/bin").mkdir(parents=True)
+            (repo / ".venv/lib").mkdir()
+            (repo / "antitype").mkdir()
+            (repo / "web").mkdir()
+            lib = repo / ".venv/lib/a.py"
+            lib.write_text("1")
+            fake = repo / ".venv/bin/python"
+            fake.write_text("#!/bin/sh\necho STARTED\n")
+            fake.chmod(0o755)
+            (repo / ".gitignore").write_text(".venv\nhidden.py\n.DS_Store\n")
+            code = repo / "antitype/x.py"
+            code.write_text("a = 1\n")
+
+            def git(*args: str) -> str:
+                base = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+                return subprocess.run([*base, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+            def launch() -> tuple[int, str]:
+                env = {**os.environ, "ANTITYPE_REPO": str(repo), "ANTITYPE_STATE": str(state)}
+                res = subprocess.run(
+                    [str(script), "T"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+                )
+                return res.returncode, res.stdout + res.stderr
+
+            git("init", "-q")
+            git("add", ".")
+            git("commit", "-qm", "one")
+            self.assertEqual(launch()[0], 4)  # never approved
+
+            libs = subprocess.run(
+                ["bash", "-c", 'cd .venv && shasum -a 256 lib/a.py | shasum -a 256 | cut -d" " -f1'],
+                cwd=repo, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            state.mkdir()
+            (state / "approved").write_text(f"{git('rev-parse', 'HEAD')} {libs}\n")
+            (repo / "antitype/.DS_Store").write_text("x")  # harmless macOS folder file
+            self.assertEqual(launch(), (0, "STARTED\n"))
+
+            lib.write_text("2")
+            self.assertEqual(launch()[0], 4)  # library changed
+            lib.write_text("1")
+            code.write_text("import subprocess\n")
+            self.assertEqual(launch()[0], 3)  # uncommitted edit
+            git("commit", "-qam", "two")
+            rc, out = launch()
+            self.assertEqual(rc, 4)  # new commit, not approved
+            self.assertIn("+import subprocess", out)
+            git("reset", "-q", "--hard", "HEAD~1")
+            (repo / "antitype/hidden.py").write_text("x")
+            self.assertEqual(launch()[0], 3)  # git-ignored file inside the program
 
 
 if __name__ == "__main__":

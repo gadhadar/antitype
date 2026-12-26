@@ -1,0 +1,48 @@
+#!/bin/bash
+# Starts `antitype meet` only if the code is exactly what you last approved.
+# Keep the installed copy OUTSIDE the repo so a code update cannot change this check:
+#   install -m 755 scripts/antitype-meet ~/.local/bin/antitype-meet
+set -euo pipefail
+REPO="${ANTITYPE_REPO:-$HOME/Documents/GitHub.nosync/antitype}"
+STATE="${ANTITYPE_STATE:-$HOME/.config/antitype}"
+cd "$REPO"
+
+g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c diff.external= --no-pager "$@"; }
+
+# Every installed library file, so a changed or added package is noticed too.
+libs() {
+  (cd .venv && find -L lib -type f \( -name '*.py' -o -name '*.pth' -o -name '*.so' -o -name '*.dylib' \) -print0 \
+    | LC_ALL=C sort -z | xargs -0 shasum -a 256 | LC_ALL=C sort | shasum -a 256 | cut -d' ' -f1)
+}
+
+changed=$(g status --porcelain --untracked-files=all; g status --porcelain --ignored -- antitype web | grep '^!!' | grep -vE '__pycache__|/\.DS_Store$' || true)
+if [ -n "$changed" ]; then
+  echo "⛔ Not starting: these files differ from the saved version in git:"
+  echo "$changed" | head -20
+  echo "Review and commit (or undo) them, then try again."
+  exit 3
+fi
+
+head=$(g rev-parse HEAD); lib=$(libs)
+old_head=""; old_lib=""
+[ -f "$STATE/approved" ] && read -r old_head old_lib < "$STATE/approved"
+
+if [ "$head $lib" != "$old_head $old_lib" ]; then
+  echo "⚠️  Antitype has changed since you last approved it."
+  if [ "$head" != "$old_head" ] && [ -n "$old_head" ] && g cat-file -e "$old_head" 2>/dev/null; then
+    g log --format='   %h %an: %s' "$old_head..$head" | head -20
+    g diff --no-ext-diff --stat "$old_head" "$head" | tail -25
+    echo "   New lines that run programs, run hidden code or reach the internet:"
+    g diff --no-ext-diff -U0 "$old_head" "$head" -- . ':!uv.lock' ':!web/vendor' | grep -E '^\+[^+]' \
+      | grep -E 'subprocess|os\.(system|exec|popen|spawn)|eval\(|exec\(|pickle|b64decode|__import__|importlib|osascript|curl |https?://|wss?://|socket' \
+      | cut -c1-160 | head -25 || echo "   none found"
+  fi
+  if [ "$lib" != "$old_lib" ]; then echo "   The installed libraries are new or changed."; fi
+  if [ ! -t 0 ]; then echo "⛔ Not starting: run this in a terminal to approve."; exit 4; fi
+  read -r -p "Type 'approve' to trust this version: " answer
+  [ "$answer" = "approve" ] || { echo "Not started."; exit 4; }
+  mkdir -p "$STATE"; chmod 700 "$STATE"; echo "$head $lib" > "$STATE/approved"
+fi
+
+export PYTHONDONTWRITEBYTECODE=1
+exec .venv/bin/python -m antitype.cli meet "$@"

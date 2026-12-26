@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 import uuid
 
@@ -35,6 +36,11 @@ class _SpawnOptions:
     prewarmed_synth: Any = None
     prewarmed_vad: Any = None
     stt_prewarmed: bool = False
+    meeting: Any = None
+    people: Any = None
+    keep_avatar_until: float = 0.0  # time.monotonic() deadline for reopening a dropped avatar
+    on_ready: Any = None
+    request_stop: Any = None  # set by the running session; ends it promptly
 
 
 def _inspect_voice_ref(wav_path: Path, expected_sr: int) -> tuple[bool, bool, str]:
@@ -131,7 +137,7 @@ def run_preflight(
         cfg.anthropic.api_key_env,
         cfg.avatar.api_key_env,
     ):
-        if not os.environ.get(env_key, "").strip():
+        if not resolve_env(env_key, required=False):
             errors.append(f"Missing required env var {env_key} (set it in .env or your shell).")
 
     avatar_id = _resolve_avatar_id(cfg)
@@ -260,7 +266,7 @@ def _cmd_onboard(config_path: Path | None = None) -> int:
         cfg.anthropic.api_key_env,
         cfg.avatar.api_key_env,
     ):
-        val = os.environ.get(env_key, "").strip()
+        val = resolve_env(env_key, required=False)
         if val:
             _ok(f"Env {env_key}", "SET")
         else:
@@ -522,6 +528,9 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
             _ACTIVE_ROOM = room_name
 
         forward_task: asyncio.Task[None] | None = None
+        meeting_task: asyncio.Task[None] | None = None
+        people_task: asyncio.Task[None] | None = None
+        avatar_task: asyncio.Task[None] | None = None
         proactive_task: asyncio.Task[None] | None = None
         hands_task: asyncio.Task[None] | None = None
         grace_task: asyncio.Task[None] | None = None
@@ -538,6 +547,8 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
 
             await ctx.connect()
             connected = True
+            job_loop = asyncio.get_running_loop()
+            opts.request_stop = lambda: job_loop.call_soon_threadsafe(done_ev.set)
             bus = InMemoryTaskBus(task=opts.task, status="running", last_step="Starting task")
 
             desktop = MacDesktopController(blocked_apps=cfg.safety.blocked_apps)
@@ -615,12 +626,58 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     return
                 raise
 
+            if opts.keep_avatar_until:
+                avatar_gone = asyncio.Event()
+
+                @ctx.room.on("participant_disconnected")
+                def _on_avatar_left(participant: object) -> None:
+                    if getattr(participant, "identity", "") == "anam-avatar-agent":
+                        avatar_gone.set()
+
+                async def _reopen_avatar() -> None:
+                    """Anam ends sessions after a plan-dependent time; open a new one in the same room."""
+                    failures = 0
+                    while True:
+                        await avatar_gone.wait()
+                        if time.monotonic() >= opts.keep_avatar_until:
+                            logger.warning("Meeting time limit reached; leaving the avatar closed.")
+                            return
+                        avatar_gone.clear()
+                        logger.warning("Avatar session ended; opening a new one.")
+                        try:
+                            fresh = anam.AvatarSession(
+                                persona_config=_build_anam_persona_config(cfg, avatar_id=avatar_id),
+                                api_key=anam_api_key,
+                            )
+                            await fresh.start(session, room=ctx.room)
+                            await fresh.wait_for_join(timeout=30.0)
+                            failures = 0
+                            logger.warning("Avatar is back.")
+                        except Exception as exc:
+                            failures += 1
+                            if failures >= 5:
+                                logger.error("Could not reopen the avatar; giving up (%s).", type(exc).__name__)
+                                return
+                            logger.warning("Avatar did not come back (%s); retrying.", type(exc).__name__)
+                            await asyncio.sleep(3.0 * failures)
+                            avatar_gone.set()
+
+                avatar_task = asyncio.create_task(_reopen_avatar())
+
+            if opts.meeting is not None:
+                meeting_task = asyncio.create_task(opts.meeting.run())
+            if opts.people is not None:
+                people_task = asyncio.create_task(opts.people.preload())
+
             await session.start(
                 room=ctx.room,
                 agent=AntitypeAgent(
                     bus=bus,
-                    desktop=desktop,
+                    # Without desktop control the clone must not see the screen either.
+                    desktop=None if opts.no_hands else desktop,
                     instructions=load_persona(cfg.resolve_path("data/persona.md")),
+                    meeting=opts.meeting,
+                    people=opts.people,
                 ),
                 room_options=room_io.RoomOptions(close_on_disconnect=False),
             )
@@ -762,7 +819,15 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         finally:
             pending_tasks = [
                 t
-                for t in (grace_task, proactive_task, hands_task, forward_task)
+                for t in (
+                    grace_task,
+                    proactive_task,
+                    hands_task,
+                    forward_task,
+                    meeting_task,
+                    people_task,
+                    avatar_task,
+                )
                 if t is not None and not t.done()
             ]
             for t in pending_tasks:
@@ -890,11 +955,33 @@ def _cmd_spawn(
     countdown: int = 3,
     greeting: str = "I'm the clone. And I'll start with my task on this computer now.",
     no_prewarm: bool = False,
+    fireflies: str | None = None,
+    monica: str | None = None,
+    keep_avatar_minutes: int = 0,
+    on_ready: Any = None,
     config_path: Path | None = None,
 ) -> int:
     cfg = load_config(config_path)
 
     errors, warnings = run_preflight(cfg, snap_avatar=snap_avatar, no_hands=no_hands)
+    fireflies_key = ""
+    if fireflies is not None:
+        fireflies_key = resolve_env("FIREFLIES_API_KEY", required=False)
+        if not fireflies_key:
+            errors.append("--fireflies needs FIREFLIES_API_KEY (set it in .env or your shell).")
+    people = None
+    if monica is not None:
+        from antitype.people import MonicaPeople
+
+        monica_url = resolve_env("MONICA_URL", required=False)
+        monica_key = resolve_env("MONICA_API_KEY", required=False)
+        if not monica_url or not monica_key:
+            errors.append("--monica needs MONICA_URL and MONICA_API_KEY (set them in .env or your shell).")
+        else:
+            try:
+                people = MonicaPeople(monica_url, monica_key, level=monica)
+            except ValueError as exc:
+                errors.append(str(exc))
     for w in warnings:
         logger.warning("Preflight: %s", w)
     if errors:
@@ -930,7 +1017,14 @@ def _cmd_spawn(
         greeting=greeting,
         avatar_id=avatar_id,
         ephemeral_avatar_id=ephemeral_avatar_id,
+        people=people,
+        keep_avatar_until=time.monotonic() + keep_avatar_minutes * 60 if keep_avatar_minutes else 0.0,
+        on_ready=on_ready,
     )
+    if fireflies_key:
+        from antitype.meeting import FirefliesFeed
+
+        opts.meeting = FirefliesFeed(fireflies_key, title=fireflies or "")
 
     # Register all LiveKit plugins on the main thread before JobExecutorType.THREAD runs.
     from livekit.agents import AgentServer, JobExecutorType
@@ -946,6 +1040,7 @@ def _cmd_spawn(
         auth_token = ""
         close_task: asyncio.Task[None] | None = None
         forced = False
+        registered = asyncio.Event()
         installed_signals: list[signal.Signals] = []
         loop = asyncio.get_running_loop()
         try:
@@ -960,6 +1055,7 @@ def _cmd_spawn(
                         port=port,
                         default_room=active_room,
                         auth_token=auth_token,
+                        ready=registered.is_set,
                     )
                 except OSError as exc:
                     print(
@@ -986,7 +1082,7 @@ def _cmd_spawn(
                 )
                 logger.info("Local MLX models and Silero VAD ready.")
 
-            if not no_web and actual_port is not None:
+            if not no_web and actual_port is not None and opts.on_ready is None:
                 print(f"\nLiveKit Room:     {active_room}")
                 print(f"OBS /stage URL:   http://127.0.0.1:{actual_port}/stage?k={auth_token}")
                 print(f"Interactive Mac:  http://127.0.0.1:{actual_port}/stage?k={auth_token}&mic=1")
@@ -1001,11 +1097,18 @@ def _cmd_spawn(
                 ws_url=resolve_env(cfg.livekit.url_env),
                 api_key=resolve_env(cfg.livekit.api_key_env),
                 api_secret=resolve_env(cfg.livekit.api_secret_env),
+                host="127.0.0.1",
                 port=0,
                 num_idle_processes=0,
                 load_threshold=float("inf"),
             )
             server.rtc_session()(_make_spawn_entrypoint(cfg, opts))
+
+            @server.on("worker_registered")
+            def _on_registered(*_args: object) -> None:
+                registered.set()
+                if opts.on_ready is not None:
+                    opts.on_ready()
 
             main_task = asyncio.current_task()
             closing = False
@@ -1030,6 +1133,12 @@ def _cmd_spawn(
                         main_task.cancel()
                     return
                 closing = True
+                registered.clear()  # stop pages rejoining while the room is being closed
+                if opts.request_stop is not None:
+                    try:
+                        opts.request_stop()
+                    except RuntimeError:
+                        pass  # the session has already finished
                 logger.info("Shutting down Antitype cleanly (press Ctrl+C again to force)...")
                 if server is not None:
                     close_task = loop.create_task(server.aclose())
@@ -1176,6 +1285,42 @@ def _build_parser() -> argparse.ArgumentParser:
         default="I'm the clone. And I'll start with my task on this computer now.",
         help="Opening line spoken by the clone when spawned.",
     )
+    spawn_p.add_argument(
+        "--fireflies",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TITLE",
+        help="Give the clone the live Fireflies transcript of your active meeting (optionally matched by title).",
+    )
+    spawn_p.add_argument(
+        "--monica",
+        nargs="?",
+        const="basic",
+        default=None,
+        choices=["basic", "full"],
+        help=(
+            "Let the clone look people up in Monica. basic (default): name, job, company, last contact. "
+            "full: also descriptions, relationships, notes, activities and calls."
+        ),
+    )
+
+    meet_p = sub.add_parser(
+        "meet",
+        parents=[config_parent],
+        help="Join a video call (Teams, Zoom, Google Meet...) as the clone (no desktop control or screen access).",
+    )
+    meet_p.add_argument("title", nargs="?", default="",
+                        help="Part of the meeting title. Only needed if Fireflies is in several meetings at once.")
+    meet_p.add_argument("--with", dest="guest", default="", metavar="NAME", help="Who the clone should greet.")
+    meet_p.add_argument("--monica", action="store_const", const="basic", default=None,
+                        help="Let the clone look people up in Monica: name, job, company, last contact.")
+    meet_p.add_argument("--monica-full", dest="monica", action="store_const", const="full",
+                        help="Also descriptions, relationships, notes, activities and calls.")
+    meet_p.add_argument("--no-fireflies", action="store_true", help="Do not use the live transcript.")
+    meet_p.add_argument("--minutes", type=int, default=60, help="Stop the clone after this many minutes (default: 60).")
+    meet_p.add_argument("--no-obs", action="store_true", help="Do not open OBS.")
+    meet_p.add_argument("--verbose", action="store_true", help="Show detailed logs.")
     return parser
 
 
@@ -1207,6 +1352,19 @@ def main() -> int:
             preview_only=args.preview_only,
             config_path=config_path,
         )
+    if args.command == "meet":
+        from antitype.meet import run_meeting
+
+        return run_meeting(
+            args.title,
+            guest=args.guest,
+            monica=args.monica,
+            no_fireflies=args.no_fireflies,
+            minutes=args.minutes,
+            obs=not args.no_obs,
+            verbose=args.verbose,
+            config_path=config_path,
+        )
     if args.command == "spawn":
         return _cmd_spawn(
             args.task,
@@ -1220,6 +1378,8 @@ def main() -> int:
             countdown=args.countdown,
             greeting=args.greeting,
             no_prewarm=args.no_prewarm,
+            fireflies=args.fireflies,
+            monica=args.monica,
             config_path=config_path,
         )
     return 1

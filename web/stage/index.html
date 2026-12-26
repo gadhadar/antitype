@@ -196,7 +196,7 @@
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+  <script src="/vendor/livekit-client-2.26.3.umd.js"></script>
   <script type="module">
     const stageEl = document.getElementById("stage");
     const videoEl = document.getElementById("avatar");
@@ -227,8 +227,75 @@
     if (params.get("fullscreen") === "1") {
       document.body.classList.add("fullscreen");
     }
+    // Meeting bridge: ?mic_device= hears the meeting, ?out_device= speaks into it (matched by
+    // device name), and ?listen=1 also plays both sides on the default speakers.
+    const micDeviceName = params.get("mic_device") || "";
+    const outDeviceName = params.get("out_device") || "";
+    const listenLocally = params.get("listen") === "1";
+    const hideHud = params.get("hud") === "0";
     let activeRoom = null;
     let micLive = false;
+    let meetingMonitor = null;
+    let cloneMonitor = null;
+
+    async function findDevice(kind, name) {
+      // Device names stay hidden until microphone permission is granted.
+      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+      probe.getTracks().forEach((t) => t.stop());
+      const wanted = name.toLowerCase();
+      const found = (await navigator.mediaDevices.enumerateDevices()).find(
+        (d) => d.kind === kind && !["default", "communications"].includes(d.deviceId)
+          && d.label.toLowerCase().includes(wanted)
+      );
+      // Never fall back to the real microphone or speakers.
+      if (!found) throw new Error(`Audio device "${name}" not found`);
+      return found.deviceId;
+    }
+
+    function stopMeetingMonitor() {
+      if (!meetingMonitor) return;
+      meetingMonitor.srcObject.getTracks().forEach((t) => t.stop());
+      meetingMonitor = null;
+    }
+
+    async function applyMic(enabled) {
+      const mic = activeRoom.localParticipant;
+      if (!enabled || !micDeviceName) {
+        stopMeetingMonitor();
+        return mic.setMicrophoneEnabled(enabled);
+      }
+      const raw = {
+        deviceId: { exact: await findDevice("audioinput", micDeviceName) },
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      };
+      await mic.setMicrophoneEnabled(true, raw);
+      if (listenLocally && !meetingMonitor) {
+        const el = new Audio();
+        el.srcObject = await navigator.mediaDevices.getUserMedia({ audio: raw });
+        meetingMonitor = el;
+        await el.play();
+      }
+    }
+
+    async function routeOutput() {
+      if (!outDeviceName) return;
+      try {
+        await videoEl.setSinkId(await findDevice("audiooutput", outDeviceName));
+      } catch (err) {
+        videoEl.volume = 0;
+        setHud("Audio error", String(err.message || err), false);
+        throw err;
+      }
+    }
+
+    function playCloneLocally(track) {
+      if (!listenLocally || !outDeviceName) return;
+      cloneMonitor = cloneMonitor || new Audio();
+      cloneMonitor.srcObject = new MediaStream([track]);
+      cloneMonitor.play().catch(() => {});
+    }
     let micQueue = Promise.resolve();
 
     function renderMicBtn() {
@@ -243,9 +310,10 @@
       micLive = enabled;
       renderMicBtn();
       micQueue = micQueue
-        .then(() => activeRoom.localParticipant.setMicrophoneEnabled(enabled))
+        .then(() => applyMic(enabled))
         .catch((err) => {
           console.warn("[Antitype] Mic toggle failed:", err);
+          setHud("Audio error", String(err.message || err), false);
           micLive = false;
           renderMicBtn();
         });
@@ -656,9 +724,10 @@
         if (cfg.ui) {
           ambientIntervalMs = (cfg.ui.hologram_ambient_interval_sec || 5.0) * 1000;
           bodyMaskEnabled = cfg.ui.body_masked_scan !== false;
-          hudEl.style.display = cfg.ui.show_hud === false ? "none" : "flex";
+          hudEl.style.display = hideHud || cfg.ui.show_hud === false ? "none" : "flex";
         }
         initSegmenter();
+        await routeOutput();
 
         // Single combined MediaStream on <video> keeps WebRTC RTCP audio+video lip-sync tightly locked
         const avStream = new MediaStream();
@@ -690,6 +759,7 @@
             avStream.getAudioTracks().forEach((t) => avStream.removeTrack(t));
             avStream.addTrack(track.mediaStreamTrack);
             playSynced();
+            playCloneLocally(track.mediaStreamTrack);
           }
         });
 

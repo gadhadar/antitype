@@ -56,6 +56,14 @@ uv run antitype test-voice
 uv run antitype spawn --task "Open TextEdit and draft a short coffee-break summary"
 ```
 
+## Meetings (Teams, Zoom, Google Meet)
+
+```bash
+antitype-meet
+```
+
+See [docs/MEETINGS.md](docs/MEETINGS.md) for setup, options and troubleshooting.
+
 ## Interactive Mac & iPhone Setup
 - **Interactive Mac Browser (`/stage?mic=1`):** Open `http://127.0.0.1:8787/stage?k=<token>&mic=1` on your Mac to watch the avatar/HUD and talk in one tab using the **Talk (M)** pill (or press `M`), with no HTTPS tunnel required.
 - **iPhone Safari (`/phone`):** iOS Safari requires HTTPS for `getUserMedia()`. Expose port `8787` privately to your own devices with `tailscale serve https / http://127.0.0.1:8787` (recommended), or use `cloudflared tunnel --url http://127.0.0.1:8787` (keep the `?k=<token>` URL private and stop the tunnel after your session). Open `<https-url>/phone?k=<token>` and tap **Call Clone**.
