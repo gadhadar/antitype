@@ -635,6 +635,204 @@ class RemoteControlTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(collector, return_exceptions=True)
 
 
+class FirefliesFeedTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_feed_from_socket_to_brain_context(self) -> None:
+        from aiohttp import web
+        import socketio
+
+        from antitype import meeting as mod
+
+        sio = socketio.AsyncServer(async_mode="aiohttp")
+        app = web.Application()
+        sio.attach(app, socketio_path="/ws/realtime")
+        seen: dict = {}
+
+        async def _connect(sid, _environ, auth):
+            seen["auth"] = auth
+
+            async def _send():
+                for cid, who, text, start in (
+                    ("2", "Ravi", "Second line", 5.0),
+                    ("1", "Maya", "Frist", 1.0),
+                    ("1", "Maya", "First line", 1.0),
+                ):
+                    await sio.emit(
+                        "transcription.broadcast",
+                        {"payload": {"chunk_id": cid, "speaker_name": who, "text": text, "start_time": start}},
+                        to=sid,
+                    )
+
+            sio.start_background_task(_send)
+
+        async def _graphql(_request):
+            return web.json_response(
+                {"data": {"active_meetings": [{"id": "a", "title": "HOD"}, {"id": "b", "title": "Sales"}]}}
+            )
+
+        sio.on("connect", _connect)
+        app.router.add_post("/graphql", _graphql)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            with (
+                mock.patch.object(mod, "_GRAPHQL_URL", f"{base}/graphql"),
+                mock.patch.object(mod, "_REALTIME_URL", base),
+            ):
+                ambiguous = mod.FirefliesFeed("k", poll_sec=0.05)
+                task = asyncio.create_task(ambiguous.run())
+                await asyncio.sleep(0.2)
+                task.cancel()
+                self.assertNotIn("auth", seen)
+
+                feed = mod.FirefliesFeed("k", title="hod")
+                task = asyncio.create_task(feed.run())
+                for _ in range(60):
+                    if "First line" in feed.context():
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(seen["auth"], {"token": "Bearer k", "transcriptId": "a"})
+                self.assertEqual(feed.context(), "Maya: First line\nRavi: Second line")
+
+                ctx = llm.ChatContext.empty()
+                agent = AntitypeAgent(bus=InMemoryTaskBus(task="t", status="running"), meeting=feed)
+                await agent.on_user_turn_completed(ctx, llm.ChatMessage(role="user", content=["hi"]))
+                self.assertIn("Ravi: Second line", ctx.items[-1].text_content)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        finally:
+            await runner.cleanup()
+
+
+class MonicaPeopleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lookup_levels_and_failures(self) -> None:
+        from aiohttp import web
+
+        from antitype.people import MonicaPeople
+
+        contact = {
+            "id": 7,
+            "complete_name": "Asha Rao",
+            "description": "PRIVATE-DESC",
+            "last_activity_together": "2026-11-02T00:00:00Z",
+            "information": {
+                "career": {"job": "CTO", "company": "Acme"},
+                "dates": {"birthdate": {"date": "1980-SECRET"}},
+                "relationships": {
+                    "family": {
+                        "contacts": [
+                            {"relationship": {"name": "sister"}, "contact": {"complete_name": "Mina Rao"}}
+                        ]
+                    }
+                },
+            },
+            "addresses": [{"street": "SECRET-ST"}],
+            "contactFields": [{"content": "SECRET-PHONE"}],
+        }
+        seen: list[tuple[str, str]] = []
+
+        async def _api(request):
+            seen.append((request.method, request.path_qs))
+            if request.headers.get("Authorization") != "Bearer good":
+                return web.json_response({"message": "Unauthenticated."}, status=401)
+            if request.path == "/api/contacts":
+                rows = {
+                    "1": [contact, {"id": 8, "complete_name": "Asha Menon", "description": "knows Rao"}],
+                    "2": [{"id": 9, "complete_name": "Ravi Iyer"}, {"id": 1, "complete_name": "Me", "is_me": True}],
+                }
+                return web.json_response({"data": rows[request.query["page"]], "meta": {"last_page": 2}})
+            if request.path == "/api/contacts/7":
+                return web.json_response({"data": contact})
+            if request.path in ("/api/contacts/8", "/api/contacts/9"):
+                return web.json_response({"data": {"id": 8, "complete_name": "Asha Menon"}})
+            if request.path == "/api/contacts/7/notes":
+                return web.json_response({"data": [{"body": "PRIVATE-NOTE", "created_at": "2026-10-01"}]})
+            return web.json_response({"data": []})
+
+        app = web.Application()
+        app.router.add_route("*", "/{tail:.*}", _api)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        base = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        try:
+            basic = await MonicaPeople(base, "good").lookup("Asha Row")
+            self.assertNotIn("Menon", basic)
+            self.assertIn("Acme", basic)
+            self.assertNotIn("PRIVATE", basic)
+            self.assertNotIn("Mina", basic)
+            full = await MonicaPeople(base, "good", level="full").lookup("Asha Rao")
+            self.assertIn("PRIVATE-NOTE", full)
+            self.assertIn("Mina Rao (sister)", full)
+            self.assertNotIn("SECRET", basic + full)
+            both = await MonicaPeople(base, "good", level="full").lookup("Asha")
+            self.assertEqual(len(json.loads(both)["matches"]), 2)
+            self.assertNotIn("PRIVATE-NOTE", both)
+            self.assertIn("No matching", await MonicaPeople(base, "good").lookup("Zed"))
+            with self.assertLogs("antitype.people", level="ERROR"):
+                self.assertIn("unavailable", await MonicaPeople(base, "bad").lookup("Asha"))
+            from antitype import people as people_mod
+
+            slow = MonicaPeople(base, "good")
+            release = asyncio.Event()
+
+            async def _slow_load():
+                await release.wait()
+                return []
+
+            with (
+                mock.patch.object(slow, "_load_names", _slow_load),
+                mock.patch.object(people_mod, "_MAX_WAIT_FOR_NAMES", 0.02),
+            ):
+                self.assertIn("still loading", await slow.lookup("Asha"))
+                release.set()
+                self.assertIn("No matching", await slow.lookup("Asha"))
+            self.assertEqual({m for m, _ in seen}, {"GET"})
+            self.assertFalse(any("Asha" in p or "query" in p for _, p in seen))
+        finally:
+            await runner.cleanup()
+
+        with self.assertRaises(ValueError):
+            MonicaPeople("http://monica.example.com", "k")
+        bus = InMemoryTaskBus(task="t", status="running")
+        with_people = AntitypeAgent(bus=bus, people=MonicaPeople(base, "good"))
+        self.assertEqual(len(with_people.tools), len(AntitypeAgent(bus=bus).tools) + 1)
+
+
+class OpenRouterSupportTests(unittest.TestCase):
+    def test_keychain_reference(self) -> None:
+        from antitype import config
+
+        ok = mock.Mock(returncode=0, stdout="s3cret\n")
+        missing = mock.Mock(returncode=44, stdout="")
+        with (
+            mock.patch.dict(os.environ, {"ANTITYPE_KC": "keychain:svc"}),
+            mock.patch.dict(config._keychain_cache, {}, clear=True),
+            mock.patch.object(config.subprocess, "run", side_effect=[missing, missing, ok]) as run,
+        ):
+            self.assertEqual(config.resolve_env("ANTITYPE_KC", required=False), "")
+            with self.assertRaises(RuntimeError):
+                config.resolve_env("ANTITYPE_KC")
+            self.assertEqual(config.resolve_env("ANTITYPE_KC"), "s3cret")
+            self.assertEqual(config.resolve_env("ANTITYPE_KC"), "s3cret")
+            self.assertEqual(run.call_count, 3)
+
+    def test_function_tools_only_for_openrouter(self) -> None:
+        from anthropic.types.computer_member_name import ComputerMemberName
+        from typing import get_args
+
+        from antitype.hands.function_tools import build_function_tools, needs_function_tools
+
+        self.assertTrue(needs_function_tools("https://openrouter.ai/api/"))
+        self.assertFalse(needs_function_tools("https://api.anthropic.com"))
+        self.assertFalse(needs_function_tools("https://notopenrouter.ai"))
+        self.assertEqual(
+            {t["name"] for t in build_function_tools()}, set(get_args(ComputerMemberName))
+        )
+
+
 class WorkerResilienceTests(unittest.IsolatedAsyncioTestCase):
     async def test_transient_retry_and_fatal_error_sets_bus_error(self) -> None:
         import anthropic

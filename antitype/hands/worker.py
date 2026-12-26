@@ -17,6 +17,7 @@ from antitype.hands.desktop import (
     DesktopHaltedError,
     MacDesktopController,
 )
+from antitype.hands.function_tools import build_function_tools, needs_function_tools
 
 logger = logging.getLogger(__name__)
 
@@ -435,6 +436,8 @@ class ComputerUseWorker:
                 "cache_control": {"type": "ephemeral"},
             }
         ]
+        if needs_function_tools(str(self._client.base_url)):
+            tools = build_function_tools()
         system = [
             {
                 "type": "text",

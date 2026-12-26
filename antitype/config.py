@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, fields
 import logging
 import os
 from pathlib import Path
+import subprocess
 import tomllib
 from typing import Any, TypeVar
 
@@ -143,8 +144,35 @@ def load_dotenv_file(path: Path = Path(".env")) -> None:
             os.environ.setdefault(key, value)
 
 
+_KEYCHAIN_PREFIX = "keychain:"
+_keychain_cache: dict[str, str] = {}
+
+
+def _read_keychain(service: str) -> str:
+    """Return a generic password from the macOS login keychain, or "" if unavailable."""
+    if service not in _keychain_cache:
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        secret = proc.stdout.strip() if proc.returncode == 0 else ""
+        if not secret:
+            logger.warning("No readable keychain item for service %r.", service)
+            return ""
+        _keychain_cache[service] = secret
+    return _keychain_cache[service]
+
+
 def resolve_env(env_name: str, *, required: bool = True) -> str:
+    """Read an env var; a value of `keychain:<service>` is looked up in the macOS keychain."""
     value = os.environ.get(env_name, "").strip()
+    if value.startswith(_KEYCHAIN_PREFIX):
+        value = _read_keychain(value[len(_KEYCHAIN_PREFIX):].strip())
     if required and not value:
         raise RuntimeError(
             f"Missing required environment variable {env_name!r}. "

@@ -35,6 +35,8 @@ class _SpawnOptions:
     prewarmed_synth: Any = None
     prewarmed_vad: Any = None
     stt_prewarmed: bool = False
+    meeting: Any = None
+    people: Any = None
 
 
 def _inspect_voice_ref(wav_path: Path, expected_sr: int) -> tuple[bool, bool, str]:
@@ -131,7 +133,7 @@ def run_preflight(
         cfg.anthropic.api_key_env,
         cfg.avatar.api_key_env,
     ):
-        if not os.environ.get(env_key, "").strip():
+        if not resolve_env(env_key, required=False):
             errors.append(f"Missing required env var {env_key} (set it in .env or your shell).")
 
     avatar_id = _resolve_avatar_id(cfg)
@@ -260,7 +262,7 @@ def _cmd_onboard(config_path: Path | None = None) -> int:
         cfg.anthropic.api_key_env,
         cfg.avatar.api_key_env,
     ):
-        val = os.environ.get(env_key, "").strip()
+        val = resolve_env(env_key, required=False)
         if val:
             _ok(f"Env {env_key}", "SET")
         else:
@@ -522,6 +524,8 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
             _ACTIVE_ROOM = room_name
 
         forward_task: asyncio.Task[None] | None = None
+        meeting_task: asyncio.Task[None] | None = None
+        people_task: asyncio.Task[None] | None = None
         proactive_task: asyncio.Task[None] | None = None
         hands_task: asyncio.Task[None] | None = None
         grace_task: asyncio.Task[None] | None = None
@@ -615,12 +619,19 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
                     return
                 raise
 
+            if opts.meeting is not None:
+                meeting_task = asyncio.create_task(opts.meeting.run())
+            if opts.people is not None:
+                people_task = asyncio.create_task(opts.people.preload())
+
             await session.start(
                 room=ctx.room,
                 agent=AntitypeAgent(
                     bus=bus,
                     desktop=desktop,
                     instructions=load_persona(cfg.resolve_path("data/persona.md")),
+                    meeting=opts.meeting,
+                    people=opts.people,
                 ),
                 room_options=room_io.RoomOptions(close_on_disconnect=False),
             )
@@ -762,7 +773,14 @@ def _make_spawn_entrypoint(cfg: AntitypeConfig, opts: _SpawnOptions):
         finally:
             pending_tasks = [
                 t
-                for t in (grace_task, proactive_task, hands_task, forward_task)
+                for t in (
+                    grace_task,
+                    proactive_task,
+                    hands_task,
+                    forward_task,
+                    meeting_task,
+                    people_task,
+                )
                 if t is not None and not t.done()
             ]
             for t in pending_tasks:
@@ -890,11 +908,31 @@ def _cmd_spawn(
     countdown: int = 3,
     greeting: str = "I'm the clone. And I'll start with my task on this computer now.",
     no_prewarm: bool = False,
+    fireflies: str | None = None,
+    monica: str | None = None,
     config_path: Path | None = None,
 ) -> int:
     cfg = load_config(config_path)
 
     errors, warnings = run_preflight(cfg, snap_avatar=snap_avatar, no_hands=no_hands)
+    fireflies_key = ""
+    if fireflies is not None:
+        fireflies_key = resolve_env("FIREFLIES_API_KEY", required=False)
+        if not fireflies_key:
+            errors.append("--fireflies needs FIREFLIES_API_KEY (set it in .env or your shell).")
+    people = None
+    if monica is not None:
+        from antitype.people import MonicaPeople
+
+        monica_url = resolve_env("MONICA_URL", required=False)
+        monica_key = resolve_env("MONICA_API_KEY", required=False)
+        if not monica_url or not monica_key:
+            errors.append("--monica needs MONICA_URL and MONICA_API_KEY (set them in .env or your shell).")
+        else:
+            try:
+                people = MonicaPeople(monica_url, monica_key, level=monica)
+            except ValueError as exc:
+                errors.append(str(exc))
     for w in warnings:
         logger.warning("Preflight: %s", w)
     if errors:
@@ -930,7 +968,12 @@ def _cmd_spawn(
         greeting=greeting,
         avatar_id=avatar_id,
         ephemeral_avatar_id=ephemeral_avatar_id,
+        people=people,
     )
+    if fireflies_key:
+        from antitype.meeting import FirefliesFeed
+
+        opts.meeting = FirefliesFeed(fireflies_key, title=fireflies or "")
 
     # Register all LiveKit plugins on the main thread before JobExecutorType.THREAD runs.
     from livekit.agents import AgentServer, JobExecutorType
@@ -1176,6 +1219,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default="I'm the clone. And I'll start with my task on this computer now.",
         help="Opening line spoken by the clone when spawned.",
     )
+    spawn_p.add_argument(
+        "--fireflies",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="TITLE",
+        help="Give the clone the live Fireflies transcript of your active meeting (optionally matched by title).",
+    )
+    spawn_p.add_argument(
+        "--monica",
+        nargs="?",
+        const="basic",
+        default=None,
+        choices=["basic", "full"],
+        help=(
+            "Let the clone look people up in Monica. basic (default): name, job, company, last contact. "
+            "full: also descriptions, relationships, notes, activities and calls."
+        ),
+    )
     return parser
 
 
@@ -1220,6 +1282,8 @@ def main() -> int:
             countdown=args.countdown,
             greeting=args.greeting,
             no_prewarm=args.no_prewarm,
+            fireflies=args.fireflies,
+            monica=args.monica,
             config_path=config_path,
         )
     return 1
