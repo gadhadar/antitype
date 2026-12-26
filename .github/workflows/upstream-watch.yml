@@ -1,0 +1,77 @@
+name: Upstream watch
+
+# Checks dominikbraun/antitype daily and opens a pull request in this fork when it has new
+# commits. Titles are marked [Security] when a commit or advisory looks security-related.
+# Nothing is merged automatically: this app can control a Mac and read API keys.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: upstream-watch
+
+jobs:
+  check:
+    if: github.repository == 'gadhadar/antitype'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      UPSTREAM: dominikbraun/antitype
+      BRANCH: upstream-sync
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Open or update the pull request
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags "${UPSTREAM_URL:-https://github.com/$UPSTREAM.git}" main
+          new=$(git rev-parse FETCH_HEAD)
+          count=$(git rev-list --count "HEAD..$new")
+          if [ "$count" -eq 0 ]; then
+            echo "No new upstream commits." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          words='security|vulnerab|CVE-[0-9]|GHSA-|exploit|injection|XSS|CSRF|RCE|sanitiz|auth bypass|token leak|secret'
+          flagged=$(git log --format='%h %s' -i -E --grep="$words" "HEAD..$new" | tr -d '`' | head -20)
+          advisories=$(gh api "repos/$UPSTREAM/security-advisories?state=published&per_page=10" \
+            --jq '.[] | "\(.ghsa_id) \(.severity) \(.summary)"' | tr -d '`' || echo "Could not read advisories")
+
+          title="Upstream updates ($count new commits)"
+          if [ -n "$flagged" ]; then title="[Security] $title"; fi
+
+          # Commit text comes from another repository, so it only ever appears in code blocks.
+          {
+            echo "New commits from \`$UPSTREAM\`. Review before merging; nothing is merged automatically."
+            echo
+            echo "**Possibly security-related commits** (keyword match, so it can miss some)"
+            printf '```text\n%s\n```\n' "${flagged:-None found}"
+            echo "**Published upstream advisories**"
+            printf '```text\n%s\n```\n' "${advisories:-None}"
+            echo "**All new commits**"
+            printf '```text\n%s\n```\n' "$(git log --format='%h %an: %s' -n 50 "HEAD..$new" | tr -d '`')"
+            echo "**Files changed**"
+            printf '```text\n%s\n```\n' "$(git diff --stat=100 "HEAD...$new" | tail -40 | tr -d '`')"
+          } > "$RUNNER_TEMP/body.md"
+          cat "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
+
+          git push --force origin "$new:refs/heads/$BRANCH"
+          number=$(gh pr list --base main --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+          elif ! gh pr create --base main --head "$BRANCH" --title "$title" --body-file "$RUNNER_TEMP/body.md"; then
+            echo "::error::Upstream has $count new commits, but the pull request could not be opened. Allow it under Settings > Actions > General, or open one from the $BRANCH branch."
+            exit 1
+          fi
