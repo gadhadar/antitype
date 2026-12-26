@@ -56,6 +56,20 @@ uv run antitype test-voice
 uv run antitype spawn --task "Open TextEdit and draft a short coffee-break summary"
 ```
 
+## Meetings (Teams, Zoom)
+
+Needs OBS (scene collection `Antitype` showing `/stage`) and the BlackHole 2ch and 16ch audio devices.
+
+```bash
+install -m 755 scripts/antitype-meet ~/.local/bin/antitype-meet   # once
+antitype-meet "Weekly sync" --with Sam
+```
+
+In the meeting choose microphone **BlackHole 2ch**, speaker **BlackHole 16ch**, camera **OBS Virtual Camera**. Ctrl+C stops everything.
+
+- `antitype-meet` starts only code you have approved. If the code or an installed library changed, it shows what changed and asks first. Reinstall it by hand if you update the script.
+- During a meeting the clone cannot control the Mac or see the screen. A watchdog blocks unexpected programs and reports unexpected internet lookups (`~/Library/Logs/Antitype/security.log`). It is a tripwire, not a sandbox: it cannot see inside native libraries.
+
 ## Interactive Mac & iPhone Setup
 - **Interactive Mac Browser (`/stage?mic=1`):** Open `http://127.0.0.1:8787/stage?k=<token>&mic=1` on your Mac to watch the avatar/HUD and talk in one tab using the **Talk (M)** pill (or press `M`), with no HTTPS tunnel required.
 - **iPhone Safari (`/phone`):** iOS Safari requires HTTPS for `getUserMedia()`. Expose port `8787` privately to your own devices with `tailscale serve https / http://127.0.0.1:8787` (recommended), or use `cloudflared tunnel --url http://127.0.0.1:8787` (keep the `?k=<token>` URL private and stop the tunnel after your session). Open `<https-url>/phone?k=<token>` and tap **Call Clone**.

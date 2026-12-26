@@ -31,6 +31,12 @@ def _device(name: str, kind: str) -> int:
     raise RuntimeError(f"Audio {kind} device {name!r} not found")
 
 
+def loudest_channel(data: bytes, channels: int) -> bytes:
+    """Mono PCM16 from the loudest channel; apps differ in which channels of a wide device they use."""
+    frames = np.frombuffer(data, dtype=np.int16).reshape(-1, channels)
+    return frames[:, int(np.abs(frames.astype(np.int32)).max(axis=0).argmax())].tobytes()
+
+
 class _Player:
     """Mono PCM16 playback that drops old audio rather than building up delay."""
 
@@ -61,11 +67,13 @@ class _Player:
 
 
 async def _run_once(
-    creds: tuple[str, str, str], hear: int, speak: _Player, listen: tuple[_Player, _Player] | None
+    creds: tuple[str, str, str], room_prefix: str, hear: int, speak: _Player, listen: tuple[_Player, _Player] | None
 ) -> None:
     url, key, secret = creds
     async with api.LiveKitAPI(url, key, secret) as lk:
         for room_info in (await lk.room.list_rooms(api.ListRoomsRequest())).rooms:
+            if not room_info.name.startswith(room_prefix):
+                continue
             people = await lk.room.list_participants(api.ListParticipantsRequest(room=room_info.name))
             if any(p.identity == _AVATAR for p in people.participants):
                 break
@@ -94,7 +102,8 @@ async def _run_once(
 
     @room.on("participant_disconnected")
     def _on_left(participant) -> None:
-        if participant.identity == _AVATAR:
+        # The avatar may drop and come back; only the clone itself leaving ends the call.
+        if participant.identity.startswith("agent-"):
             ended.set()
 
     @room.on("disconnected")
@@ -122,9 +131,10 @@ async def _run_once(
             frames.get_nowait()
         frames.put_nowait(pcm)
 
+    channels = int(sd.query_devices(hear)["max_input_channels"])
+
     def _capture(data, _frames, _time, _status) -> None:
-        mono = np.frombuffer(data, dtype=np.int16).reshape(-1, 2)[:, 0]
-        loop.call_soon_threadsafe(_push, mono.tobytes())
+        loop.call_soon_threadsafe(_push, loudest_channel(bytes(data), channels))
 
     async def _send() -> None:
         nonlocal peak
@@ -143,7 +153,7 @@ async def _run_once(
     sender = asyncio.create_task(_send())
     try:
         with sd.RawInputStream(
-            samplerate=_RATE, blocksize=_FRAME, device=hear, channels=2, dtype="int16", callback=_capture
+            samplerate=_RATE, blocksize=_FRAME, device=hear, channels=channels, dtype="int16", callback=_capture
         ):
             await ended.wait()
     finally:
@@ -164,7 +174,7 @@ async def _main(args: argparse.Namespace) -> None:
     logger.info("Waiting for a clone session")
     while True:
         try:
-            await _run_once(creds, hear, speak, listen)  # type: ignore[arg-type]
+            await _run_once(creds, args.room_prefix, hear, speak, listen)  # type: ignore[arg-type]
         except Exception as exc:
             logger.warning("Bridge problem (%s); retrying", type(exc).__name__)
         await asyncio.sleep(1)
@@ -175,6 +185,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hear", default="BlackHole 16ch", help="Device the meeting app uses as its speaker.")
     parser.add_argument("--speak", default="BlackHole 2ch", help="Device the meeting app uses as its microphone.")
+    parser.add_argument("--room-prefix", default="", help="Only join LiveKit rooms starting with this.")
     parser.add_argument("--no-listen", action="store_true", help="Do not play the call on the default speakers.")
     try:
         asyncio.run(_main(parser.parse_args()))

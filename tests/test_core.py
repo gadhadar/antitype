@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1246,6 +1249,169 @@ class PreflightAndOnboardTests(unittest.TestCase):
                     pos += 12 + length
                 self.assertTrue({b"IHDR", b"IDAT", b"IEND"}.issubset(chunk_types))
                 self.assertFalse(chunk_types & {b"eXIf", b"tEXt", b"iTXt", b"zTXt"})
+
+
+class WebHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+
+        self.ready = False
+        cfg = load_config(Path("antitype.toml"), dotenv_path=Path(".nonexistent_env"))
+        env = {
+            "LIVEKIT_URL": "wss://example.livekit.cloud",
+            "LIVEKIT_API_KEY": "devkey",
+            "LIVEKIT_API_SECRET": "secret_key_that_is_long_enough_for_hs256_signing",
+        }
+        patcher = mock.patch.dict(os.environ, env, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        app = create_web_app(cfg, auth_token="secret-tok", ready=lambda: self.ready)
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+
+    async def test_odd_tokens_are_refused_without_crashing(self) -> None:
+        for bad in ("%C3%A9", "%FF", "secret-tok%00", ""):
+            resp = await self.client.get(f"/api/token?k={bad}")
+            self.assertEqual(resp.status, 401, bad)
+
+    async def test_no_token_until_worker_is_ready(self) -> None:
+        self.assertEqual((await self.client.get("/api/token?k=secret-tok")).status, 503)
+        self.assertEqual((await self.client.get("/api/token?k=wrong")).status, 401)
+        self.ready = True
+        self.assertEqual((await self.client.get("/api/token?k=secret-tok")).status, 200)
+
+    async def test_pages_load_only_bundled_livekit_and_send_security_headers(self) -> None:
+        for page in ("/stage", "/phone"):
+            resp = await self.client.get(page)
+            html = await resp.text()
+            self.assertEqual(re.findall(r'<script src="([^"]+)"', html), ["/vendor/livekit-client-2.26.3.umd.js"])
+            self.assertIn("frame-ancestors 'none'", resp.headers["Content-Security-Policy"])
+            self.assertEqual(resp.headers["X-Content-Type-Options"], "nosniff")
+        script = await self.client.get("/vendor/livekit-client-2.26.3.umd.js")
+        self.assertEqual(script.status, 200)
+        self.assertEqual((await self.client.get("/vendor/../.env")).status, 404)
+
+
+class MeetTests(unittest.TestCase):
+    def _guard(self, tmp: str):
+        from antitype.guard import Guard
+
+        seen: list[str] = []
+        return Guard({"livekit.cloud", "openrouter.ai"}, seen.append, Path(tmp) / "s.log"), seen
+
+    def test_guard_blocks_programs_and_flags_hosts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            guard, seen = self._guard(tmp)
+            for event, args in (
+                ("subprocess.Popen", ("/bin/sh", ["/bin/sh", "-c", "x"], None, None)),
+                ("subprocess.Popen", ("curl", ["curl"], None, None)),
+                ("os.system", ("security",)),
+            ):
+                with self.assertRaises(PermissionError):
+                    guard._hook(event, args)
+            guard._hook("subprocess.Popen", ("/usr/bin/security", [], None, None))
+            guard._hook("socket.getaddrinfo", ("x.livekit.cloud", 443))
+            guard._hook("socket.getaddrinfo", ("127.0.0.1", 443))
+            self.assertEqual(len(seen), 3)
+            guard._hook("socket.getaddrinfo", ("evil-livekit.cloud", 443))
+            guard._hook("socket.getaddrinfo", ("livekit.cloud.evil.example", 443))
+            self.assertEqual(len(seen), 5)
+            self.assertEqual(len((Path(tmp) / "s.log").read_text().splitlines()), 5)
+
+    def test_guard_really_stops_a_program(self) -> None:
+        code = (
+            "import subprocess,sys,pathlib,tempfile;from antitype.guard import Guard;"
+            "d=tempfile.mkdtemp();Guard([],print,pathlib.Path(d)/'l').install();"
+            "\ntry: subprocess.run(['/bin/echo','ESCAPED'])\nexcept PermissionError: print('stopped')"
+        )
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False).stdout
+        self.assertIn("stopped", out)
+        self.assertNotIn("ESCAPED\n", out)
+
+    def test_bridge_hears_sound_on_any_channel(self) -> None:
+        import numpy as np
+
+        from antitype.audio_bridge import loudest_channel
+
+        for channel in (0, 2, 15):
+            frames = np.zeros((480, 16), dtype=np.int16)
+            frames[:, channel] = -1234
+            out = np.frombuffer(loudest_channel(frames.tobytes(), 16), dtype=np.int16)
+            self.assertEqual(out.tolist(), [-1234] * 480)
+
+    def test_intro_always_discloses_ai(self) -> None:
+        from antitype.meet import build_intro
+
+        for owner, guest in (("", ""), ("Sam", "Ravi")):
+            greeting, task = build_intro(owner, guest)
+            self.assertIn("AI clone", greeting)
+            self.assertIn("not a human", task)
+
+    def test_no_hands_session_has_no_screen_or_network_exposure(self) -> None:
+        src = Path("antitype/cli.py").read_text(encoding="utf-8")
+        self.assertIn("desktop=None if opts.no_hands else desktop", src)
+        self.assertRegex(src, r'(?s)AgentServer\(.{0,500}?host="127\.0\.0\.1"')
+        from antitype.brain.agent import AntitypeAgent
+        agent = AntitypeAgent(bus=InMemoryTaskBus(task="t"), desktop=None, instructions="x")
+        self.assertIn("Cannot see the screen", asyncio.run(agent.look_at_screen()))
+
+
+class LaunchCheckTests(unittest.TestCase):
+    def test_changed_or_unapproved_code_does_not_start(self) -> None:
+        script = Path("scripts/antitype-meet").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, state = Path(tmp) / "repo", Path(tmp) / "state"
+            (repo / ".venv/bin").mkdir(parents=True)
+            (repo / ".venv/lib").mkdir()
+            (repo / "antitype").mkdir()
+            (repo / "web").mkdir()
+            lib = repo / ".venv/lib/a.py"
+            lib.write_text("1")
+            fake = repo / ".venv/bin/python"
+            fake.write_text("#!/bin/sh\necho STARTED\n")
+            fake.chmod(0o755)
+            (repo / ".gitignore").write_text(".venv\nhidden.py\n.DS_Store\n")
+            code = repo / "antitype/x.py"
+            code.write_text("a = 1\n")
+
+            def git(*args: str) -> str:
+                base = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+                return subprocess.run([*base, *args], capture_output=True, text=True, check=True).stdout.strip()
+
+            def launch() -> tuple[int, str]:
+                env = {**os.environ, "ANTITYPE_REPO": str(repo), "ANTITYPE_STATE": str(state)}
+                res = subprocess.run(
+                    [str(script), "T"], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False
+                )
+                return res.returncode, res.stdout + res.stderr
+
+            git("init", "-q")
+            git("add", ".")
+            git("commit", "-qm", "one")
+            self.assertEqual(launch()[0], 4)  # never approved
+
+            libs = subprocess.run(
+                ["bash", "-c", 'cd .venv && shasum -a 256 lib/a.py | shasum -a 256 | cut -d" " -f1'],
+                cwd=repo, capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            state.mkdir()
+            (state / "approved").write_text(f"{git('rev-parse', 'HEAD')} {libs}\n")
+            (repo / "antitype/.DS_Store").write_text("x")  # harmless macOS folder file
+            self.assertEqual(launch(), (0, "STARTED\n"))
+
+            lib.write_text("2")
+            self.assertEqual(launch()[0], 4)  # library changed
+            lib.write_text("1")
+            code.write_text("import subprocess\n")
+            self.assertEqual(launch()[0], 3)  # uncommitted edit
+            git("commit", "-qam", "two")
+            rc, out = launch()
+            self.assertEqual(rc, 4)  # new commit, not approved
+            self.assertIn("+import subprocess", out)
+            git("reset", "-q", "--hard", "HEAD~1")
+            (repo / "antitype/hidden.py").write_text("x")
+            self.assertEqual(launch()[0], 3)  # git-ignored file inside the program
 
 
 if __name__ == "__main__":

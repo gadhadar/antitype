@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import logging
 import os
 from pathlib import Path
 import secrets
+from urllib.parse import urlsplit
 import uuid
 
 from aiohttp import web
@@ -31,6 +33,33 @@ def resolve_web_auth_token(token: str | None = None) -> str:
     return val or secrets.token_urlsafe(24)
 
 
+_LIVEKIT_JS = "livekit-client-2.26.3.umd.js"
+
+
+def _security_headers(livekit_url: str) -> dict[str, str]:
+    """Limit what the pages may load and where they may connect."""
+    connect = "'self' https://*.livekit.cloud wss://*.livekit.cloud"
+    host = urlsplit(livekit_url).netloc
+    if host and not host.endswith(".livekit.cloud"):
+        connect += f" ws://{host} wss://{host} http://{host} https://{host}"
+    # MediaPipe (optional body mask) is the only outside code, pinned to one exact version.
+    mediapipe = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/"
+    return {
+        "Content-Security-Policy": (
+            "default-src 'self'; "
+            f"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' {mediapipe}; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; "
+            f"worker-src 'self' blob:; connect-src {connect} {mediapipe} "
+            "https://storage.googleapis.com/mediapipe-models/; "
+            "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+        "Cross-Origin-Opener-Policy": "same-origin",
+    }
+
+
 def _extract_request_token(request: web.Request) -> str:
     auth_header = request.headers.get("Authorization", "").strip()
     if auth_header.lower().startswith("bearer "):
@@ -44,6 +73,7 @@ def create_web_app(
     web_root: Path | None = None,
     default_room: str | None = None,
     auth_token: str | None = None,
+    ready: Callable[[], bool] | None = None,
 ) -> web.Application:
     root = web_root or _default_web_root()
     stage_html = root / "stage" / "index.html"
@@ -55,6 +85,12 @@ def create_web_app(
 
     app = web.Application()
     app[AUTH_TOKEN_KEY] = resolved_token
+    page_headers = _security_headers(resolve_env(cfg.livekit.url_env, required=False))
+
+    async def _add_headers(_request: web.Request, response: web.StreamResponse) -> None:
+        response.headers.update(page_headers)
+
+    app.on_response_prepare.append(_add_headers)
 
     async def handle_index(request: web.Request) -> web.StreamResponse:
         target = f"/stage?{request.query_string}" if request.query_string else "/stage"
@@ -70,13 +106,24 @@ def create_web_app(
             raise web.HTTPNotFound(text="web/phone/index.html not found")
         return web.FileResponse(phone_html)
 
+    async def handle_livekit_js(_request: web.Request) -> web.StreamResponse:
+        return web.FileResponse(root / "vendor" / _LIVEKIT_JS)
+
     async def handle_token(request: web.Request) -> web.Response:
         provided = _extract_request_token(request)
-        if not (provided and secrets.compare_digest(provided, resolved_token)):
+        if not (provided and secrets.compare_digest(
+            provided.encode("utf-8", "surrogateescape"), resolved_token.encode()
+        )):
             return web.json_response(
                 {"error": "unauthorized"},
                 status=401,
                 headers={"Cache-Control": "no-store"},
+            )
+
+        # Joining before the worker is registered creates a room that never gets an agent.
+        if ready is not None and not ready():
+            return web.json_response(
+                {"error": "starting"}, status=503, headers={"Cache-Control": "no-store"}
             )
 
         role = request.query.get("role", "stage").strip().lower()
@@ -141,6 +188,7 @@ def create_web_app(
     app.router.add_get("/stage/", handle_stage)
     app.router.add_get("/phone", handle_phone)
     app.router.add_get("/phone/", handle_phone)
+    app.router.add_get(f"/vendor/{_LIVEKIT_JS}", handle_livekit_js)
     app.router.add_get("/api/token", handle_token)
     return app
 
@@ -153,12 +201,14 @@ async def start_web_server(
     web_root: Path | None = None,
     default_room: str | None = None,
     auth_token: str | None = None,
+    ready: Callable[[], bool] | None = None,
 ) -> tuple[web.AppRunner, int]:
     app = create_web_app(
         cfg,
         web_root=web_root,
         default_room=default_room,
         auth_token=auth_token,
+        ready=ready,
     )
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
