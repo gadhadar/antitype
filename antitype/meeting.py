@@ -32,7 +32,8 @@ class FirefliesFeed:
         """Log a status line only when it changes, so polling stays quiet."""
         if text != self._last_note:
             self._last_note = text
-            logger.info("[Fireflies] %s", text)
+            level = logging.WARNING if "restart" in text else logging.INFO
+            logger.log(level, "[Fireflies] %s", text)
 
     def add_chunk(self, event: Any) -> None:
         data = event.get("payload", event) if isinstance(event, dict) else None
@@ -80,7 +81,7 @@ class FirefliesFeed:
         ]
         if len(found) > 1:
             self._note(
-                f"{len(found)} meetings match; restart with --fireflies \"part of the title\" to pick one."
+                f"{len(found)} meetings match; restart with part of the meeting title to pick one."
             )
             return None
         if not found:

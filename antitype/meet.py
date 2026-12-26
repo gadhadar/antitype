@@ -1,4 +1,4 @@
-"""One command for joining a Teams or Zoom call as the clone: `antitype meet "Weekly sync"`."""
+"""One command for joining a video call as the clone: `antitype meet`."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def _start_obs() -> None:
 
 
 def run_meeting(
-    title: str,
+    title: str = "",
     *,
     guest: str = "",
     monica: str | None = None,
@@ -118,11 +118,14 @@ def run_meeting(
         print(f"Could not check for leftover sessions ({type(exc).__name__}); continuing.")
     if obs:
         _start_obs()
+    if not no_fireflies and not resolve_env("FIREFLIES_API_KEY", required=False):
+        print("No Fireflies key set, so the clone will not have the live transcript.")
+        no_fireflies = True
     greeting, task = build_intro(resolve_env("ANTITYPE_OWNER_NAME", required=False), guest)
 
     def _ready() -> None:
         print(
-            "\n✅ Clone is ready. In Teams or Zoom choose:\n"
+            "\n✅ Clone is ready. In Teams, Zoom or Google Meet choose:\n"
             f"     Microphone  {_MIC}\n"
             f"     Speaker     {_SPEAKER}\n"
             "     Camera      OBS Virtual Camera\n"

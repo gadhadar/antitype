@@ -1308,12 +1308,15 @@ def _build_parser() -> argparse.ArgumentParser:
     meet_p = sub.add_parser(
         "meet",
         parents=[config_parent],
-        help="Join a Teams or Zoom call as the clone (no desktop control or screen access).",
+        help="Join a video call (Teams, Zoom, Google Meet...) as the clone (no desktop control or screen access).",
     )
-    meet_p.add_argument("title", help="Meeting title, used to find the live Fireflies transcript.")
+    meet_p.add_argument("title", nargs="?", default="",
+                        help="Part of the meeting title. Only needed if Fireflies is in several meetings at once.")
     meet_p.add_argument("--with", dest="guest", default="", metavar="NAME", help="Who the clone should greet.")
-    meet_p.add_argument("--monica", nargs="?", const="basic", default=None, choices=["basic", "full"],
-                        help="Let the clone look people up in Monica.")
+    meet_p.add_argument("--monica", action="store_const", const="basic", default=None,
+                        help="Let the clone look people up in Monica: name, job, company, last contact.")
+    meet_p.add_argument("--monica-full", dest="monica", action="store_const", const="full",
+                        help="Also descriptions, relationships, notes, activities and calls.")
     meet_p.add_argument("--no-fireflies", action="store_true", help="Do not use the live transcript.")
     meet_p.add_argument("--minutes", type=int, default=60, help="Stop the clone after this many minutes (default: 60).")
     meet_p.add_argument("--no-obs", action="store_true", help="Do not open OBS.")

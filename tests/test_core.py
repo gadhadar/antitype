@@ -1329,6 +1329,17 @@ class MeetTests(unittest.TestCase):
         self.assertIn("stopped", out)
         self.assertNotIn("ESCAPED\n", out)
 
+    def test_meet_command_needs_no_arguments(self) -> None:
+        from antitype.cli import _build_parser
+
+        def parse(*args: str):
+            return _build_parser().parse_args(["meet", *args])
+
+        plain = parse()
+        self.assertEqual((plain.title, plain.guest, plain.monica, plain.minutes), ("", "", None, 60))
+        self.assertEqual((parse("--monica", "Weekly").monica, parse("--monica", "Weekly").title), ("basic", "Weekly"))
+        self.assertEqual(parse("--monica-full").monica, "full")
+
     def test_bridge_hears_sound_on_any_channel(self) -> None:
         import numpy as np
 
